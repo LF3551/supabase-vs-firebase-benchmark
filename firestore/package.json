@@ -1,0 +1,10 @@
+{
+  "name": "firestore-rules-benchmark",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "@firebase/rules-unit-testing": "5.0.0",
+    "firebase": "^12.0.0",
+    "firebase-tools": "16.0.1"
+  }
+}

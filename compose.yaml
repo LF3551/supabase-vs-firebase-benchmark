@@ -1,0 +1,51 @@
+services:
+  postgres:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: benchpassword
+      POSTGRES_DB: appdb
+    ports:
+      - "55432:5432"
+    volumes:
+      - ./init.sql:/docker-entrypoint-initdb.d/01-init.sql:ro
+    command:
+      - postgres
+      - -c
+      - shared_buffers=256MB
+      - -c
+      - work_mem=16MB
+      - -c
+      - track_io_timing=on
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d appdb"]
+      interval: 1s
+      timeout: 3s
+      retries: 20
+
+  postgrest:
+    image: postgrest/postgrest:v12.2.8
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      PGRST_DB_URI: postgres://authenticator:benchpassword@postgres:5432/appdb
+      PGRST_DB_SCHEMAS: api
+      PGRST_DB_ANON_ROLE: anon
+      PGRST_JWT_SECRET: super-secret-jwt-token-with-at-least-32-characters-long
+      PGRST_DB_MAX_ROWS: 1000
+    ports:
+      - "53000:3000"
+
+  firestore-emulator:
+    image: eclipse-temurin:25-jre
+    working_dir: /work
+    volumes:
+      - ./firestore:/work
+    command:
+      - sh
+      - -c
+      - |
+        apt-get update -qq && apt-get install -y -qq nodejs npm >/dev/null &&
+        test -d node_modules || npm install --no-audit --no-fund >/dev/null &&
+        ./node_modules/.bin/firebase emulators:exec --project demo-bench --only firestore "node rules_test.mjs"

@@ -1,0 +1,7 @@
+__pycache__/
+.venv/
+node_modules/
+firestore/node_modules/
+firestore-debug.log
+firebase-debug.log
+.DS_Store
