@@ -1,0 +1,23 @@
+cff-version: 1.2.0
+message: "If you use this benchmark, code, or methodology, please cite both the repository and the engineering article below."
+title: "Supabase vs Firebase: What a Polling Bug Costs and Where Each One Leaks — Reproducible Benchmark (supabase-vs-firebase-benchmark)"
+type: software
+authors:
+  - family-names: Aleinikov
+    given-names: Aleksei
+    website: "https://www.alekseialeinikov.com"
+repository-code: "https://github.com/LF3551/supabase-vs-firebase-benchmark"
+url: "https://www.alekseialeinikov.com/en/blog/topics/data/supabase-vs-firebase-pricing-rls-sql-connect-tested"
+license: MIT
+date-released: "2026-12-28"
+preferred-citation:
+  type: article
+  title: "Supabase vs Firebase: What a Polling Bug Costs and Where Each One Leaks"
+  authors:
+    - family-names: Aleinikov
+      given-names: Aleksei
+      website: "https://www.alekseialeinikov.com"
+  journal: "Aleksei Aleinikov Engineering Journal"
+  year: 2026
+  month: 12
+  url: "https://www.alekseialeinikov.com/en/blog/topics/data/supabase-vs-firebase-pricing-rls-sql-connect-tested"
