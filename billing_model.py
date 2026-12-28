@@ -8,16 +8,22 @@ published pricing (verified December 2026):
      100 GB file storage (+$0.0213/GB), 250 GB uncached egress (+$0.09/GB).
    - SQL reads/writes are NOT metered per row; heavier workloads upgrade compute
      (Small $15 -> net +$5 after $10 credit; Medium $60 -> net +$50; Large $110 -> net +$100).
-   - Spend Cap is ON by default on Pro (caps overages at $25 + chosen compute add-on).
+   - Spend Cap is ON by default on Pro. It keeps the bill at $25 + compute, and once a quota
+     (disk, egress, MAU) is exceeded Supabase applies restrictions after a grace period
+     (API requests answered with HTTP 402, read-only database). Compute is never capped.
+   - Egress in the model is uncached egress; cached egress has its own 250 GB quota ($0.03/GB).
 
 2. Firebase Cloud Firestore (Blaze pay-as-you-go, includes Spark daily/monthly free quotas):
    - Free quotas: 50,000 reads/day (1.5M/30d), 20,000 writes/day (600k/30d),
      20,000 deletes/day, 1 GiB storage, 10 GiB/mo egress, 50,000 Auth MAU.
-   - Single-region (e.g. us-central1): $0.03 / 100k reads, $0.09 / 100k writes, $0.15 / GiB-mo storage.
+   - Single-region us-central1: $0.03 / 100k reads, $0.09 / 100k writes, $0.15 / GiB-mo storage.
+   - Single-region europe-west3 (Frankfurt): $0.039 / 100k reads, $0.117 / 100k writes, $0.117 / GiB-mo.
    - Multi-region (e.g. nam5 / eur3): $0.06 / 100k reads, $0.18 / 100k writes, $0.18 / GiB-mo storage.
    - Network egress (Google Cloud standard internet egress after 10 GiB free): ~$0.12 / GiB.
-   - Identity Platform / Firebase Auth overage (>50k MAU): $0.0055 / MAU (50k–100k tier),
-     $0.0046 / MAU (100k–1M tier).
+   - Plain Firebase Authentication (email, social, anonymous sign-in) has NO per-MAU charge.
+     Only projects upgraded to Identity Platform (needed for MFA, SAML/OIDC, blocking functions,
+     multi-tenancy) pay per MAU above 50k: $0.0055 / MAU (50k–100k), $0.0046 / MAU (100k–1M).
+     The model prints both variants.
 
 3. Firebase SQL Connect (formerly Firebase Data Connect, Blaze + Cloud SQL for PostgreSQL):
    - Operations: 250,000 GraphQL queries/mutations free per month, then $0.90 / 1,000,000 operations
@@ -46,8 +52,9 @@ class Workload:
     cloud_sql_instance: float      # equivalent Cloud SQL Postgres monthly compute
 
 
-def firebase_auth_cost(mau: int) -> float:
-    if mau <= 50_000:
+def firebase_auth_cost(mau: int, identity_platform: bool = False) -> float:
+    # Plain Firebase Authentication does not bill per MAU; Identity Platform does above 50k.
+    if not identity_platform or mau <= 50_000:
         return 0.0
     tier1 = min(mau - 50_000, 50_000) * 0.0055
     tier2 = max(0, mau - 100_000) * 0.0046
@@ -72,7 +79,7 @@ def supabase_cost(w: Workload, spend_cap_on: bool = False) -> dict[str, object]:
         return {
             "plan": "Pro (Spend Cap ON)",
             "total_usd": round(base + compute_net, 2),
-            "throttled_if_exceeded": overages_possible,
+            "restricted_after_grace_period": overages_possible,
         }
 
     mau_over = max(0, w.mau - 100_000) * 0.00325
@@ -90,26 +97,34 @@ def supabase_cost(w: Workload, spend_cap_on: bool = False) -> dict[str, object]:
     }
 
 
-def firestore_cost(w: Workload, multi_region: bool = False) -> dict[str, object]:
+FIRESTORE_RATES = {
+    # location: (reads / 100k, writes / 100k, storage / GiB-month)
+    "us-central1": (0.03, 0.09, 0.15),
+    "europe-west3": (0.039, 0.117, 0.117),
+    "multi-region (eur3/nam5)": (0.06, 0.18, 0.18),
+}
+
+
+def firestore_cost(
+    w: Workload, location: str = "us-central1", identity_platform: bool = False
+) -> dict[str, object]:
     doc_reads = w.requests_per_month * w.rows_per_read_request
     billable_reads = max(0, doc_reads - 50_000 * 30)
     billable_writes = max(0, w.writes_per_month - 20_000 * 30)
     billable_gb = max(0.0, w.db_gb - 1.0)
     billable_egress = max(0.0, w.egress_gb - 10.0)
 
-    read_rate = 0.06 if multi_region else 0.03
-    write_rate = 0.18 if multi_region else 0.09
-    storage_rate = 0.18 if multi_region else 0.15
+    read_rate, write_rate, storage_rate = FIRESTORE_RATES[location]
 
     reads_usd = (billable_reads / 100_000.0) * read_rate
     writes_usd = (billable_writes / 100_000.0) * write_rate
     storage_usd = billable_gb * storage_rate
     egress_usd = billable_egress * 0.12
-    auth_usd = firebase_auth_cost(w.mau)
+    auth_usd = firebase_auth_cost(w.mau, identity_platform)
 
     total = reads_usd + writes_usd + storage_usd + egress_usd + auth_usd
     return {
-        "region_mode": "multi-region (eur3/nam5)" if multi_region else "single-region (us-central1)",
+        "location": location,
         "doc_reads_total": doc_reads,
         "total_usd": round(total, 2),
         "breakdown": {
@@ -122,13 +137,13 @@ def firestore_cost(w: Workload, multi_region: bool = False) -> dict[str, object]
     }
 
 
-def sql_connect_cost(w: Workload) -> dict[str, object]:
+def sql_connect_cost(w: Workload, identity_platform: bool = False) -> dict[str, object]:
     total_ops = w.requests_per_month + w.writes_per_month
     billable_ops = max(0, total_ops - 250_000)
     ops_usd = (billable_ops / 1_000_000.0) * 0.90
     sql_disk_usd = w.db_gb * 0.17
     egress_usd = max(0.0, w.egress_gb - 10.0) * 0.12
-    auth_usd = firebase_auth_cost(w.mau)
+    auth_usd = firebase_auth_cost(w.mau, identity_platform)
     total = w.cloud_sql_instance + sql_disk_usd + ops_usd + egress_usd + auth_usd
     return {
         "total_ops": total_ops,
@@ -180,7 +195,8 @@ WORKLOADS = [
         name="4_runaway_24h_useEffect_loop",
         # 400 open browser tabs polling a 150-item feed once per second for 24 hours:
         # 400 * 86,400 = 34,560,000 requests * 150 docs = 5,184,000,000 document reads in 24h!
-        # Assuming ~0.5 KB/row = ~2,472 GB egress if uncached (or 180 GB if small payloads/delta).
+        # Egress assumption: about 10 KB per compressed 150-row response -> 34.56M * 10 KB = ~346 GB.
+        # Uncompressed JSON at ~0.5 KB/row would be ~2,470 GB; see the article for that variant.
         mau=12_000,
         db_gb=4.0,
         egress_gb=350.0,
@@ -199,10 +215,20 @@ def main() -> None:
         report[w.name] = {
             "supabase_default_cap_on": supabase_cost(w, spend_cap_on=True),
             "supabase_cap_off": supabase_cost(w, spend_cap_on=False),
-            "firestore_single_region": firestore_cost(w, multi_region=False),
-            "firestore_multi_region_eu_us": firestore_cost(w, multi_region=True),
             "firebase_sql_connect": sql_connect_cost(w),
+            "firestore_us_central1": firestore_cost(w, "us-central1"),
+            "firestore_europe_west3": firestore_cost(w, "europe-west3"),
+            "firestore_multi_region": firestore_cost(w, "multi-region (eur3/nam5)"),
         }
+        if w.mau > 50_000:
+            # Same workload after upgrading Firebase Authentication to Identity Platform.
+            report[w.name]["with_identity_platform"] = {
+                "auth_usd": round(firebase_auth_cost(w.mau, True), 2),
+                "firebase_sql_connect": sql_connect_cost(w, True)["total_usd"],
+                "firestore_us_central1": firestore_cost(w, "us-central1", True)["total_usd"],
+                "firestore_europe_west3": firestore_cost(w, "europe-west3", True)["total_usd"],
+                "firestore_multi_region": firestore_cost(w, "multi-region (eur3/nam5)", True)["total_usd"],
+            }
     print("=== PART 4: MONTHLY & INCIDENT BILLING MODEL (USD) ===")
     print(json.dumps(report, indent=2))
 

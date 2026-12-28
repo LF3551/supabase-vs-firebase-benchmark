@@ -10,18 +10,22 @@
 """
 Supabase-style PostgreSQL Row Level Security (RLS) + PostgREST benchmark.
 
-Part 1 — Four real authorization traps tested over HTTP via PostgREST:
+Part 1 — Authorization traps tested over HTTP via PostgREST:
+  0. New table with no GRANT (permission denied), then the GRANT alone without RLS (all rows open).
   1. Table created via SQL migration without ENABLE ROW LEVEL SECURITY (anon leaks all rows).
   2. ENABLE ROW LEVEL SECURITY with zero policies (silent 200 OK empty array, no 403).
   3. UPDATE policy checking user_id without validating target team_id in WITH CHECK (cross-tenant move).
   4. SQL VIEW without security_invoker = true bypassing base-table RLS as view owner.
 
-Part 2 — Five RLS policy patterns timed on 250,000 orders across 2,500 teams & 25,000 users:
-  P1. Unindexed user_id + auth.uid() (Seq Scan evaluating GUC/JSON per row).
-  P2. Indexed user_id + VOLATILE helper auth.uid_volatile() (index exists, planner still scans all 250k rows!).
-  P3. Indexed user_id + bare STABLE auth.uid() vs (SELECT auth.uid()) InitPlan.
-  P4. Multi-tenant subquery policy: team_id IN (SELECT team_id FROM api.team_members WHERE user_id = auth.uid()) without RLS bypass / composite index.
-  P5. Optimized multi-tenant policy: SECURITY DEFINER STABLE helper wrapped in (SELECT ...) + composite index (team_id, created_at DESC).
+Part 2 — Eight RLS policy patterns timed on 250,000 orders across 2,500 teams & 25,000 users:
+  P1.  No index on user_id, bare auth.uid() (Seq Scan, helper evaluated per row).
+  P1b. No index, (SELECT auth.uid()) (Seq Scan, helper evaluated once as an InitPlan).
+  P2.  Index + custom VOLATILE plpgsql helper called bare (index cannot be used).
+  P2b. Index + stock STABLE sql auth.uid() called bare (index is used without any wrapper).
+  P3.  Index + (SELECT auth.uid()).
+  P4.  Multi-tenant subquery policy, no indexes, RLS on team_members, VOLATILE helper.
+  P4b. Same subquery policy with stock helpers and both indexes (run after P5).
+  P5.  SECURITY DEFINER STABLE uuid[] helper wrapped in (SELECT ...) + both indexes.
 
 Each query runs 5 times inside an authenticated transaction; we verify identical row counts
 and report the median of the last 4 runs plus EXPLAIN (ANALYZE, BUFFERS) shared buffer hits.
@@ -189,6 +193,33 @@ def run_security_traps(conn: psycopg.Connection) -> dict[str, object]:
 
     results: dict[str, object] = {}
 
+    # Trap 0 (the 2026 Supabase default): a new table with no explicit GRANT is not reachable at all.
+    with conn.cursor() as cur:
+        cur.execute(
+            """
+            DROP TABLE IF EXISTS api.invoices;
+            CREATE TABLE api.invoices (id bigint PRIMARY KEY, team_id uuid NOT NULL, cents integer NOT NULL);
+            INSERT INTO api.invoices SELECT g, gen_random_uuid(), 100 FROM generate_series(1, 1000) AS g;
+            """
+        )
+    conn.commit()
+    reload_postgrest_schema(conn)
+    r0_anon = httpx.get(f"{PGRST_URL}/invoices?limit=5", headers=anon_headers)
+    r0_user = httpx.get(f"{PGRST_URL}/invoices?limit=5", headers=user_headers)
+    # The usual fix for that error is a GRANT. Without ENABLE ROW LEVEL SECURITY it opens every row.
+    with conn.cursor() as cur:
+        cur.execute("GRANT SELECT ON api.invoices TO anon, authenticated;")
+    conn.commit()
+    r0_after = httpx.get(f"{PGRST_URL}/invoices?limit=5", headers=anon_headers)
+    results["trap0_no_grant_then_grant_without_rls"] = {
+        "no_grant_anon_status": r0_anon.status_code,
+        "no_grant_anon_code": r0_anon.json().get("code"),
+        "no_grant_anon_message": r0_anon.json().get("message"),
+        "no_grant_authenticated_status": r0_user.status_code,
+        "after_grant_anon_status": r0_after.status_code,
+        "after_grant_anon_range": r0_after.headers.get("content-range"),
+    }
+
     # Trap 1: SQL migration created table in exposed schema without ENABLE ROW LEVEL SECURITY.
     r1 = httpx.get(f"{PGRST_URL}/orders?select=id,amount_cents&limit=5", headers=anon_headers)
     results["trap1_rls_off_anon"] = {
@@ -299,6 +330,7 @@ def measure_sql(conn: psycopg.Connection, query: str) -> dict[str, object]:
     buffers_hit = 0
     row_count = -1
     plan_top = ""
+    orders_scan = ""
 
     with conn.cursor() as cur:
         for i in range(5):
@@ -325,6 +357,8 @@ def measure_sql(conn: psycopg.Connection, query: str) -> dict[str, object]:
             times_ms.append(float(m_exec.group(1)))
             if i == 4:
                 plan_top = explain_lines[0].split(" (actual")[0].strip()
+                m_scan = re.search(r"((?:Seq|Index Only|Index|Bitmap Heap) Scan)[^\n]* on orders", full)
+                orders_scan = m_scan.group(1) if m_scan else ""
                 # Last Buffers line or sum top-level shared hits
                 buffers_hit = max((int(h) for h, _ in m_buf), default=0)
 
@@ -334,6 +368,7 @@ def measure_sql(conn: psycopg.Connection, query: str) -> dict[str, object]:
         "all_runs_ms": [round(x, 3) for x in times_ms],
         "shared_buffers_hit": buffers_hit,
         "plan": plan_top,
+        "orders_scan": orders_scan,
     }
 
 
@@ -363,6 +398,15 @@ def run_rls_performance(conn: psycopg.Connection) -> dict[str, object]:
     conn.commit()
     perf["P1_unindexed_auth_uid"] = measure_sql(conn, user_query)
 
+    # P1b: still no index, but the helper is wrapped in (SELECT ...). Isolates the InitPlan effect on a Seq Scan.
+    with conn.cursor() as cur:
+        cur.execute("DROP POLICY p_bench ON api.orders;")
+        cur.execute(
+            "CREATE POLICY p_bench ON api.orders FOR SELECT TO authenticated USING (user_id = (SELECT auth.uid()));"
+        )
+    conn.commit()
+    perf["P1b_unindexed_initplan_uid"] = measure_sql(conn, user_query)
+
     # P2: Indexed user_id + custom plpgsql VOLATILE helper without (SELECT ...) -> index ignored / per-row call!
     with conn.cursor() as cur:
         reset_policies(cur)
@@ -373,6 +417,16 @@ def run_rls_performance(conn: psycopg.Connection) -> dict[str, object]:
         )
     conn.commit()
     perf["P2_indexed_plpgsql_no_initplan"] = measure_sql(conn, user_query)
+
+    # P2b: same index, stock STABLE sql auth.uid() called bare (no wrapper). Isolates the index effect:
+    # a STABLE function is a valid index condition, so the wrapper is not what makes this case fast.
+    with conn.cursor() as cur:
+        cur.execute("DROP POLICY p_bench ON api.orders;")
+        cur.execute(
+            "CREATE POLICY p_bench ON api.orders FOR SELECT TO authenticated USING (user_id = auth.uid());"
+        )
+    conn.commit()
+    perf["P2b_indexed_bare_stable_uid"] = measure_sql(conn, user_query)
 
     # P3: Indexed user_id + (SELECT auth.uid()) InitPlan
     with conn.cursor() as cur:
@@ -428,6 +482,23 @@ def run_rls_performance(conn: psycopg.Connection) -> dict[str, object]:
     conn.commit()
     perf["P5_multitenant_security_definer_array_indexed"] = measure_sql(conn, user_query)
 
+    # P4b: same indexes as P5, but the plain subquery policy with stock helpers and RLS still on
+    # team_members. Isolates what the SECURITY DEFINER array helper adds once indexes exist.
+    with conn.cursor() as cur:
+        cur.execute("DROP POLICY p_bench ON api.orders;")
+        cur.execute("DROP POLICY tm_bench ON api.team_members;")
+        cur.execute(
+            "CREATE POLICY tm_bench ON api.team_members FOR SELECT TO authenticated USING (user_id = (SELECT auth.uid()));"
+        )
+        cur.execute(
+            """
+            CREATE POLICY p_bench ON api.orders FOR SELECT TO authenticated
+            USING (team_id IN (SELECT team_id FROM api.team_members WHERE user_id = (SELECT auth.uid())));
+            """
+        )
+    conn.commit()
+    perf["P4b_multitenant_subquery_indexed_stock_helpers"] = measure_sql(conn, user_query)
+
     return perf
 
 
@@ -440,6 +511,8 @@ def main() -> None:
 
     # Sanity assertions: own-user policies return 10 rows; 2-team policies return 200 rows.
     assert perf["P1_unindexed_auth_uid"]["rows"] == perf["P2_indexed_plpgsql_no_initplan"]["rows"] == perf["P3_indexed_initplan_uid"]["rows"] == 10
+    assert perf["P1b_unindexed_initplan_uid"]["rows"] == perf["P2b_indexed_bare_stable_uid"]["rows"] == 10
+    assert perf["P4b_multitenant_subquery_indexed_stock_helpers"]["rows"] == 200
     assert perf["P4_multitenant_naive_subquery"]["rows"] == perf["P5_multitenant_security_definer_array_indexed"]["rows"] == 200
 
     print("\n=== PART 1: SUPABASE / POSTGRES + POSTGREST AUTHORIZATION TRAPS ===")

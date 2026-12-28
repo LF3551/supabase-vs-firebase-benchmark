@@ -1,6 +1,6 @@
 # supabase-vs-firebase-benchmark
 
-Scripts for the article [Supabase vs Firebase: RLS Traps, Per-Document Bills, and SQL Connect Tested](https://www.alekseialeinikov.com/en/blog/topics/data/supabase-vs-firebase-pricing-rls-sql-connect-tested)
+Scripts for the article [Supabase vs Firebase: What a Polling Bug Costs and Where Each One Leaks](https://www.alekseialeinikov.com/en/blog/topics/data/supabase-vs-firebase-pricing-rls-sql-connect-tested)
 ([German version](https://www.alekseialeinikov.com/de/blog/topics/data/supabase-vs-firebase-kosten-dsgvo-rls-test)).
 
 Reproducible tests comparing Supabase's PostgreSQL + PostgREST Row Level Security (RLS) stack,
@@ -11,9 +11,9 @@ Cloud Firestore, and Firebase SQL Connect (formerly Firebase Data Connect).
 
 | Script | What it verifies |
 | --- | --- |
-| `rls_test.py` | **Part 1:** four PostgREST + PostgreSQL RLS authorization traps (missing `ENABLE ROW LEVEL SECURITY`, RLS enabled with zero policies, `UPDATE` tenant-ID spoof without `WITH CHECK`, SQL `VIEW` bypassing RLS without `security_invoker = true`). **Part 2:** five RLS policy patterns timed on 250,000 rows across 2,500 teams and 25,000 users (5 runs each, median of last 4, `EXPLAIN (ANALYZE, BUFFERS)`). |
+| `rls_test.py` | **Part 1:** PostgREST + PostgreSQL RLS authorization traps (a new table with no `GRANT`, then the `GRANT` alone without RLS; missing `ENABLE ROW LEVEL SECURITY`, RLS enabled with zero policies, `UPDATE` tenant-ID spoof without `WITH CHECK`, SQL `VIEW` bypassing RLS without `security_invoker = true`). **Part 2:** eight RLS policy patterns timed on 250,000 rows across 2,500 teams and 25,000 users (5 runs each, median of last 4, `EXPLAIN (ANALYZE, BUFFERS)`). Three of them (`P1b`, `P2b`, `P4b`) change one thing at a time, so the effect of the index, of the `(SELECT auth.uid())` wrapper and of the `SECURITY DEFINER` helper can be read separately. |
 | `firestore/rules_test.mjs` | Five Cloud Firestore Security Rules cases in the official Firestore Emulator: rules-are-not-filters (`PERMISSION_DENIED` on unfiltered list), missing client `limit()` clause failing with 3 matching docs in the DB, the hard 10-call `exists()`/`get()` ceiling per single-document request, recursive wildcard `/{document=**}` overriding `allow read: if false`, and partial-field `role: "admin"` escalation without `affectedKeys().hasOnly(...)`. |
-| `billing_model.py` | Deterministic monthly and 24-hour runaway-loop cost calculator across 4 workloads using official published pricing for Supabase (Free / Pro with Spend Cap ON and OFF), Cloud Firestore (single-region and multi-region), and Firebase SQL Connect + Cloud SQL for PostgreSQL. |
+| `billing_model.py` | Deterministic monthly and 24-hour runaway-loop cost calculator across 4 workloads using official published pricing for Supabase (Free / Pro with Spend Cap ON and OFF), Cloud Firestore (`us-central1`, `europe-west3` and multi-region), and Firebase SQL Connect + Cloud SQL for PostgreSQL. Firebase Authentication is priced both ways: plain (no per-user charge) and after the Identity Platform upgrade. |
 
 ## Versions
 
